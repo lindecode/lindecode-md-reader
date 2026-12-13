@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 LindeCode S.A.S. y sus autores. SPDX-License-Identifier: MIT
+"""LindeCode MD Reader — Servidor local seguro para explorar archivos .md con índice al vuelo."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+MAX_FILE_BYTES = 1024 * 1024  # 1 MB para Markdown
+MAX_ASSET_BYTES = 5 * 1024 * 1024  # 5 MB para imágenes locales
+MAX_DEPTH = 6
+MAX_FILES_PER_PROJECT = 400
+ALLOWED_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+}
+
+TASK_DONE_RE = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+")
+TASK_PENDING_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+")
+FINDING_OPEN_RE = re.compile(r"^\s*-\s*\*\*Estado:\*\*\s*Abierto\b", re.IGNORECASE)
+FINDING_PROGRESS_RE = re.compile(r"^\s*-\s*\*\*Estado:\*\*\s*En\s+curso\b", re.IGNORECASE)
+
+CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("plan", ("working-in-progress", "plan", "roadmap", "todo", "status", "avance", "backlog")),
+    ("req", ("req", "requisito", "spec", "funcional")),
+    ("decision", ("adr", "decision", "arquitectura", "architecture")),
+    ("finding", ("hallazgo", "audit", "security", "amenaza", "vulnerab")),
+    ("process", ("manual", "proceso", "operations", "runbook", "despliegue", "incidente", "guia")),
+]
+
+IGNORED_DIRS = {
+    ".git",
+    ".git_",
+    ".hg",
+    ".svn",
+    ".idea",
+    ".vscode",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "__pycache__",
+}
+
+CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+class MarkdownCatalog:
+    """Escanea raíces autorizadas y entrega índice/contenido .md con defensa anti-traversal."""
+
+    def __init__(self, roots: list[Path], max_file_bytes: int = MAX_FILE_BYTES) -> None:
+        self.roots: list[Path] = []
+        self.max_file_bytes = max_file_bytes
+        for root in roots:
+            resolved = root.expanduser().resolve()
+            if resolved.is_dir() and resolved not in self.roots:
+                self.roots.append(resolved)
+
+    def discover_projects(self) -> dict[str, Path]:
+        projects: dict[str, Path] = {}
+        for root in self.roots:
+            child_projects: list[Path] = []
+            if not (root / ".git").exists():
+                for child in sorted(self._safe_iterdir(root), key=lambda p: p.name.lower()):
+                    if not child.is_dir() or self._is_ignored_dir(child.name):
+                        continue
+                    resolved_child = child.resolve()
+                    if resolved_child.is_relative_to(root) and self._contains_markdown(resolved_child):
+                        child_projects.append(resolved_child)
+
+            if child_projects:
+                for proj in child_projects:
+                    projects[self._unique_key(projects, proj.name)] = proj
+            elif self._contains_markdown(root):
+                projects[self._unique_key(projects, root.name)] = root
+        return projects
+
+    def build_index(self) -> dict[str, Any]:
+        projects_map = self.discover_projects()
+        result_projects: list[dict[str, Any]] = []
+        for project_id, project_dir in projects_map.items():
+            docs, summary = self._scan_project(project_dir)
+            if docs:
+                result_projects.append({
+                    "id": project_id,
+                    "name": project_dir.name,
+                    "count": len(docs),
+                    "summary": summary,
+                    "docs": docs,
+                })
+        return {"projects": result_projects}
+
+    def read_document(self, project_id: str, raw_relative_path: str) -> str:
+        projects_map = self.discover_projects()
+        if project_id not in projects_map:
+            raise FileNotFoundError("Proyecto no autorizado o inexistente.")
+
+        rel_path = self._validate_relative_path(raw_relative_path)
+        project_root = projects_map[project_id].resolve()
+        candidate = (project_root / rel_path).resolve()
+
+        if not candidate.is_relative_to(project_root):
+            raise ValueError("Ruta fuera del proyecto permitido.")
+        if not candidate.is_file() or candidate.suffix.lower() != ".md":
+            raise FileNotFoundError("Documento no encontrado.")
+        if candidate.stat().st_size > self.max_file_bytes:
+            raise OverflowError("El archivo excede el tamaño máximo permitido.")
+
+        return candidate.read_text(encoding="utf-8", errors="replace")
+
+    def read_asset(self, project_id: str, raw_relative_path: str) -> tuple[bytes, str]:
+        projects_map = self.discover_projects()
+        if project_id not in projects_map:
+            raise FileNotFoundError("Proyecto no autorizado o inexistente.")
+
+        rel_path = self._validate_relative_asset_path(raw_relative_path)
+        project_root = projects_map[project_id].resolve()
+        candidate = (project_root / rel_path).resolve()
+
+        if not candidate.is_relative_to(project_root):
+            raise ValueError("Ruta de imagen fuera del proyecto permitido.")
+        ext = candidate.suffix.lower()
+        if not candidate.is_file() or ext not in ALLOWED_IMAGE_TYPES:
+            raise FileNotFoundError("Imagen no encontrada.")
+        if candidate.stat().st_size > MAX_ASSET_BYTES:
+            raise OverflowError("La imagen excede el tamaño máximo permitido.")
+
+        return candidate.read_bytes(), ALLOWED_IMAGE_TYPES[ext]
+
+    @staticmethod
+    def _validate_relative_asset_path(raw_path: str) -> str:
+        if not raw_path or not raw_path.strip():
+            raise ValueError("La ruta es obligatoria.")
+        cleaned = raw_path.strip()
+        if "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/") or ":" in cleaned:
+            raise ValueError("Ruta inválida.")
+        ext = Path(cleaned).suffix.lower()
+        if ext not in ALLOWED_IMAGE_TYPES:
+            raise ValueError("Tipo de imagen no permitido.")
+        for part in cleaned.split("/"):
+            if not part or part in {".", ".."} or part.startswith(".") or part.lower() in IGNORED_DIRS:
+                raise ValueError("Segmento de ruta no permitido.")
+        return cleaned
+
+    @staticmethod
+    def _validate_relative_path(raw_path: str) -> str:
+        if not raw_path or not raw_path.strip():
+            raise ValueError("La ruta es obligatoria.")
+        cleaned = raw_path.strip()
+        if "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/") or ":" in cleaned:
+            raise ValueError("Ruta inválida.")
+        if not cleaned.lower().endswith(".md"):
+            raise ValueError("Solo se permiten archivos .md.")
+        parts = cleaned.split("/")
+        for part in parts:
+            if not part or part in {".", ".."} or part.startswith(".") or part.lower() in IGNORED_DIRS:
+                raise ValueError("Segmento de ruta no permitido.")
+        return cleaned
+
+    def _scan_project(self, project_root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        docs: list[dict[str, Any]] = []
+        categories: dict[str, int] = {"plan": 0, "req": 0, "decision": 0, "process": 0, "finding": 0}
+        total_done = 0
+        total_pending = 0
+        open_findings = 0
+        in_progress_findings = 0
+        pending_files: list[dict[str, Any]] = []
+
+        base_depth = len(project_root.parts)
+        for current_root, dirs, files in os.walk(project_root, followlinks=False):
+            current_path = Path(current_root)
+            depth = len(current_path.parts) - base_depth
+            dirs[:] = sorted(
+                d for d in dirs if not self._is_ignored_dir(d) and depth < MAX_DEPTH
+            )
+            for filename in sorted(files, key=str.lower):
+                if not filename.lower().endswith(".md"):
+                    continue
+                file_path = (current_path / filename).resolve()
+                if not file_path.is_relative_to(project_root) or not file_path.is_file():
+                    continue
+                try:
+                    size = file_path.stat().st_size
+                except OSError:
+                    continue
+                if size > self.max_file_bytes:
+                    continue
+                rel = file_path.relative_to(project_root).as_posix()
+                group = rel.split("/", 1)[0] if "/" in rel else "Raíz"
+                kind = self._classify_doc(rel)
+                if kind in categories:
+                    categories[kind] += 1
+                title, done, pending, f_open, f_prog = self._analyze_markdown(file_path, rel, kind == "finding")
+                total_done += done
+                total_pending += pending
+                open_findings += f_open
+                in_progress_findings += f_prog
+                if pending > 0:
+                    pending_files.append({"path": rel, "title": title, "pending": pending, "done": done})
+                docs.append({
+                    "path": rel,
+                    "title": title,
+                    "group": group,
+                    "kind": kind,
+                    "tasksDone": done,
+                    "tasksPending": pending,
+                    "sizeBytes": size,
+                })
+                if len(docs) >= MAX_FILES_PER_PROJECT:
+                    break
+            if len(docs) >= MAX_FILES_PER_PROJECT:
+                break
+
+        pending_files.sort(key=lambda item: (-item["pending"], item["path"]))
+        total_tasks = total_done + total_pending
+        progress_pct = round((total_done / total_tasks) * 100) if total_tasks > 0 else None
+        summary = {
+            "tasksDone": total_done,
+            "tasksPending": total_pending,
+            "progressPct": progress_pct,
+            "openFindings": open_findings,
+            "inProgressFindings": in_progress_findings,
+            "categories": {k: v for k, v in categories.items() if v > 0},
+            "pendingFiles": pending_files[:5],
+        }
+        return docs, summary
+
+    @staticmethod
+    def _classify_doc(rel_path: str) -> str:
+        lower = rel_path.lower()
+        for kind, keywords in CATEGORY_RULES:
+            if any(kw in lower for kw in keywords):
+                return kind
+        return "general"
+
+    @staticmethod
+    def _analyze_markdown(file_path: Path, fallback: str, scan_findings: bool) -> tuple[str, int, int, int, int]:
+        title = fallback.rsplit("/", 1)[-1][:-3]
+        found_title = False
+        done = 0
+        pending = 0
+        f_open = 0
+        f_prog = 0
+        in_fence = False
+        try:
+            with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line_no, line in enumerate(handle):
+                    stripped = line.strip()
+                    if stripped.startswith("```"):
+                        in_fence = not in_fence
+                        continue
+                    if in_fence:
+                        continue
+                    if not found_title and line_no < 25 and stripped.startswith("# "):
+                        heading = stripped[2:].strip()
+                        if heading:
+                            title = heading
+                            found_title = True
+                    if TASK_DONE_RE.match(line):
+                        done += 1
+                    elif TASK_PENDING_RE.match(line):
+                        pending += 1
+                    elif scan_findings:
+                        if FINDING_OPEN_RE.match(line):
+                            f_open += 1
+                        elif FINDING_PROGRESS_RE.match(line):
+                            f_prog += 1
+        except OSError:
+            pass
+        return title, done, pending, f_open, f_prog
+
+    def _contains_markdown(self, directory: Path) -> bool:
+        base_depth = len(directory.parts)
+        for current_root, dirs, files in os.walk(directory, followlinks=False):
+            depth = len(Path(current_root).parts) - base_depth
+            dirs[:] = [d for d in dirs if not self._is_ignored_dir(d) and depth < 3]
+            if any(f.lower().endswith(".md") for f in files):
+                return True
+        return False
+
+    @staticmethod
+    def _extract_title(file_path: Path, fallback: str) -> str:
+        try:
+            with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for _ in range(20):
+                    line = handle.readline()
+                    if not line:
+                        break
+                    stripped = line.strip()
+                    if stripped.startswith("# "):
+                        heading = stripped[2:].strip()
+                        if heading:
+                            return heading
+        except OSError:
+            pass
+        return fallback.rsplit("/", 1)[-1][:-3]
+
+    @staticmethod
+    def _is_ignored_dir(name: str) -> bool:
+        lower = name.lower()
+        return name.startswith(".") or lower in IGNORED_DIRS
+
+    @staticmethod
+    def _safe_iterdir(directory: Path) -> list[Path]:
+        try:
+            return list(directory.iterdir())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _unique_key(existing: dict[str, Path], name: str) -> str:
+        key = name
+        counter = 2
+        while key in existing:
+            key = f"{name}-{counter}"
+            counter += 1
+        return key
+
+
+def create_handler(catalog: MarkdownCatalog, web_dir: Path) -> type[BaseHTTPRequestHandler]:
+    resolved_web = web_dir.resolve()
+
+    class ReaderHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/index":
+                self._send_json(HTTPStatus.OK, catalog.build_index())
+                return
+            if parsed.path == "/api/doc":
+                params = parse_qs(parsed.query)
+                project = (params.get("project") or [""])[0]
+                rel_path = (params.get("path") or [""])[0]
+                try:
+                    content = catalog.read_document(project, rel_path)
+                    self._send_bytes(HTTPStatus.OK, content.encode("utf-8"), "text/markdown; charset=utf-8")
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PATH"})
+                except OverflowError:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "FILE_TOO_LARGE"})
+                except FileNotFoundError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+                return
+            if parsed.path == "/api/asset":
+                params = parse_qs(parsed.query)
+                project = (params.get("project") or [""])[0]
+                rel_path = (params.get("path") or [""])[0]
+                try:
+                    data, mime = catalog.read_asset(project, rel_path)
+                    extra_csp = "sandbox" if mime == "image/svg+xml" else CSP_HEADER
+                    self._send_bytes(HTTPStatus.OK, data, mime, csp=extra_csp)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PATH"})
+                except OverflowError:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "FILE_TOO_LARGE"})
+                except FileNotFoundError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+                return
+            self._serve_static(parsed.path)
+
+        def _serve_static(self, raw_path: str) -> None:
+            rel = "index.html" if raw_path in {"", "/"} else raw_path.lstrip("/")
+            if "\x00" in rel or "\\" in rel or ".." in rel.split("/"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PATH"})
+                return
+            target = (resolved_web / rel).resolve()
+            if not target.is_relative_to(resolved_web) or not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            content_type = mime or "application/octet-stream"
+            if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
+                content_type += "; charset=utf-8"
+            self._send_bytes(HTTPStatus.OK, target.read_bytes(), content_type)
+
+        def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, body, "application/json; charset=utf-8")
+
+        def _send_bytes(self, status: HTTPStatus, body: bytes, content_type: str, csp: str = CSP_HEADER) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", csp)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+    return ReaderHandler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="LindeCode MD Reader (local, 127.0.0.1)")
+    parser.add_argument("--roots", nargs="+", default=[str(Path.cwd())], help="Carpetas raíz permitidas")
+    parser.add_argument("--port", type=int, default=8765, help="Puerto local (default: 8765)")
+    args = parser.parse_args()
+
+    web_dir = Path(__file__).resolve().parent / "web"
+    catalog = MarkdownCatalog([Path(r) for r in args.roots])
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(catalog, web_dir))
+    print(f"LindeCode MD Reader activo en http://127.0.0.1:{args.port}/ (Ctrl+C para detener)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

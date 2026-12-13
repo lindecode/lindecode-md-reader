@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 LindeCode S.A.S. y sus autores. SPDX-License-Identifier: MIT -->
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#111720">
+  <title>LindeCode MD Reader</title>
+  <link rel="icon" href="assets/LindeCode-iso.png" type="image/png">
+  <link rel="apple-touch-icon" href="assets/LindeCode-iso.png">
+  <link rel="stylesheet" href="css/lindecode.css">
+</head>
+<body>
+  <a class="skip-link" href="#lc-main">Saltar al contenido</a>
+
+  <header class="lc-header">
+    <div class="lc-header-inner">
+      <div class="lc-header-left">
+        <button id="menu-toggle" class="lc-icon-btn lc-only-mobile" type="button" aria-label="Abrir navegación" aria-expanded="false">☰</button>
+        <a class="lc-brand" href="#/">
+          <img class="lc-brand-iso" src="assets/LindeCode-iso.png" alt="LindeCode" width="32" height="32">
+          <span class="lc-brand-text"><strong>LindeCode</strong><small>MD Reader</small></span>
+        </a>
+      </div>
+      <div class="lc-header-right">
+        <button id="search-open" class="lc-search-trigger" type="button" aria-label="Buscar documentos (Ctrl+K)">
+          <span>Buscar…</span><kbd>Ctrl K</kbd>
+        </button>
+        <button id="reload-index" class="lc-icon-btn" type="button" title="Regenerar índice al vuelo" aria-label="Regenerar índice al vuelo">↻</button>
+        <button id="theme-toggle" class="lc-icon-btn" type="button" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema">◐</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="lc-backdrop" class="lc-backdrop" hidden></div>
+
+  <div id="lc-shell" class="lc-shell">
+    <aside class="lc-sidebar" aria-label="Proyectos y documentos">
+      <div class="lc-project-picker">
+        <label for="project-select">Proyecto</label>
+        <select id="project-select"></select>
+      </div>
+      <nav id="lc-sidebar-nav" class="lc-sidebar-nav"></nav>
+    </aside>
+
+    <main id="lc-main" class="lc-main" tabindex="-1">
+      <div id="lc-view"></div>
+    </main>
+
+    <aside id="lc-toc-aside" class="lc-toc" aria-label="En esta página" hidden>
+      <p class="lc-toc-title">En esta página</p>
+      <nav id="lc-toc-nav"></nav>
+    </aside>
+  </div>
+
+  <dialog id="search-dialog" class="lc-dialog" aria-label="Buscar en el proyecto actual">
+    <div class="lc-dialog-head">
+      <input id="search-input" type="search" placeholder="Buscar por título o texto en el proyecto actual…" autocomplete="off">
+      <button id="search-close" class="lc-icon-btn" type="button" aria-label="Cerrar búsqueda">✕</button>
+    </div>
+    <div id="search-results" class="lc-search-results"></div>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

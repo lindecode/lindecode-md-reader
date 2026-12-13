@@ -3,10 +3,15 @@
 import { renderMarkdown } from './markdown.js';
 
 const THEME_KEY = 'lindecode-md-reader-scheme';
+const CSRF_HEADER = { 'X-Requested-With': 'LindeCode-MD-Reader' };
 const shell = document.getElementById('lc-shell');
 const view = document.getElementById('lc-view');
 const projectSelect = document.getElementById('project-select');
 const sidebarNav = document.getElementById('lc-sidebar-nav');
+const activeRootsList = document.getElementById('active-roots-list');
+const pickRootBtn = document.getElementById('pick-root-btn');
+const addRootBtn = document.getElementById('add-root-btn');
+const headerPickRootBtn = document.getElementById('header-pick-root');
 const tocAside = document.getElementById('lc-toc-aside');
 const tocNav = document.getElementById('lc-toc-nav');
 const searchDialog = document.getElementById('search-dialog');
@@ -16,6 +21,9 @@ const backdrop = document.getElementById('lc-backdrop');
 const menuToggle = document.getElementById('menu-toggle');
 
 let projects = [];
+let activeRoots = [];
+let canPickNative = true;
+let isPickingRoot = false;
 let currentProjectId = null;
 const contentCache = new Map();
 
@@ -48,6 +56,123 @@ backdrop?.addEventListener('click', () => setMobileNav(false));
 
 function findProject(id) {
   return projects.find((p) => p.id === id) || projects[0] || null;
+}
+
+async function fetchRoots() {
+  try {
+    const res = await fetch('/api/roots');
+    if (!res.ok) return;
+    const data = await res.json();
+    activeRoots = data.roots || [];
+    canPickNative = data.canPickNative !== false;
+    renderActiveRoots();
+  } catch { /* ignore */ }
+}
+
+function setPickingState(busy) {
+  isPickingRoot = busy;
+  for (const btn of [pickRootBtn, addRootBtn, headerPickRootBtn]) {
+    if (btn) btn.disabled = busy;
+  }
+}
+
+function renderActiveRoots() {
+  if (!activeRootsList) return;
+  activeRootsList.replaceChildren();
+  if (!activeRoots.length) {
+    const empty = document.createElement('div');
+    empty.className = 'lc-root-chip';
+    empty.textContent = 'Sin carpeta seleccionada';
+    activeRootsList.append(empty);
+    return;
+  }
+  for (const rootPath of activeRoots) {
+    const chip = document.createElement('div');
+    chip.className = 'lc-root-chip';
+    const pathEl = document.createElement('span');
+    pathEl.className = 'lc-root-chip-path';
+    pathEl.textContent = rootPath;
+    pathEl.title = rootPath;
+    chip.append(pathEl);
+    if (activeRoots.length > 1) {
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'lc-root-remove';
+      rm.textContent = '×';
+      rm.title = `Quitar ${rootPath}`;
+      rm.setAttribute('aria-label', `Quitar ${rootPath}`);
+      rm.addEventListener('click', () => removeRoot(rootPath));
+      chip.append(rm);
+    }
+    activeRootsList.append(chip);
+  }
+}
+
+async function pickRoot(mode = 'replace') {
+  if (isPickingRoot) return;
+  if (!canPickNative) {
+    const entered = window.prompt('Ruta completa de la carpeta de proyectos:', activeRoots[0] || '');
+    if (!entered || !entered.trim()) return;
+    const nextRoots = mode === 'add' ? [...activeRoots, entered.trim()] : [entered.trim()];
+    await updateRoots(nextRoots);
+    return;
+  }
+  setPickingState(true);
+  try {
+    const res = await fetch('/api/roots/pick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
+      body: JSON.stringify({ mode }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.cancelled) return;
+    activeRoots = data.roots || activeRoots;
+    projects = (data.index && data.index.projects) || [];
+    currentProjectId = projects[0]?.id || null;
+    contentCache.clear();
+    renderActiveRoots();
+    renderProjectSelector();
+    if (window.location.hash && window.location.hash !== '#/') {
+      window.location.hash = '#/';
+    } else {
+      handleRoute();
+    }
+  } finally {
+    setPickingState(false);
+  }
+}
+
+async function updateRoots(nextRoots) {
+  setPickingState(true);
+  try {
+    const res = await fetch('/api/roots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
+      body: JSON.stringify({ roots: nextRoots }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    activeRoots = data.roots || activeRoots;
+    projects = (data.index && data.index.projects) || [];
+    currentProjectId = projects[0]?.id || null;
+    contentCache.clear();
+    renderActiveRoots();
+    renderProjectSelector();
+    if (window.location.hash && window.location.hash !== '#/') {
+      window.location.hash = '#/';
+    } else {
+      handleRoute();
+    }
+  } finally {
+    setPickingState(false);
+  }
+}
+
+async function removeRoot(rootToRemove) {
+  const remaining = activeRoots.filter((r) => r !== rootToRemove);
+  if (!remaining.length) return;
+  await updateRoots(remaining);
 }
 
 async function fetchIndex() {
@@ -171,6 +296,25 @@ function renderHome() {
   const p = document.createElement('p');
   p.textContent = 'Índice generado al vuelo desde los proyectos autorizados. Selecciona un proyecto o presiona Ctrl+K para buscar.';
   hero.append(eyebrow, h1, p);
+
+  if (!projects.length) {
+    const empty = document.createElement('section');
+    empty.className = 'lc-empty-state';
+    const eh2 = document.createElement('h2');
+    eh2.textContent = 'No se encontraron archivos Markdown (.md) en la carpeta actual';
+    const ep = document.createElement('p');
+    ep.textContent = activeRoots.length
+      ? `Carpeta actual: ${activeRoots.join(', ')}. Elige otra carpeta que contenga tus proyectos.`
+      : 'Selecciona una carpeta raíz para explorar su documentación Markdown.';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lc-btn-primary';
+    btn.textContent = 'Seleccionar carpeta de proyectos…';
+    btn.addEventListener('click', () => pickRoot('replace'));
+    empty.append(eh2, ep, btn);
+    view.replaceChildren(hero, empty);
+    return;
+  }
 
   // Resumen global de avance, pendientes y hallazgos abiertos con enlaces directos
   let totalDocs = 0;
@@ -566,8 +710,12 @@ projectSelect.addEventListener('change', () => {
   }
 });
 
+pickRootBtn?.addEventListener('click', () => pickRoot('replace'));
+addRootBtn?.addEventListener('click', () => pickRoot('add'));
+headerPickRootBtn?.addEventListener('click', () => pickRoot('replace'));
+
 document.getElementById('reload-index')?.addEventListener('click', async () => {
-  await fetchIndex();
+  await Promise.all([fetchRoots(), fetchIndex()]);
   handleRoute();
 });
 
@@ -615,6 +763,6 @@ searchInput.addEventListener('input', async () => {
 
 window.addEventListener('hashchange', handleRoute);
 applyTheme();
-fetchIndex().then(handleRoute).catch(() => {
+Promise.all([fetchRoots(), fetchIndex()]).then(handleRoute).catch(() => {
   view.textContent = 'No se pudo cargar el índice de proyectos.';
 });

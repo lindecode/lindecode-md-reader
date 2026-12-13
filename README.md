@@ -50,13 +50,18 @@ python build_exe.py --python C:\ruta\a\python.exe
 python build_exe.py --onedir
 ```
 
-Ejecución del `.exe` generado (abre automáticamente el navegador en `127.0.0.1`, desactivable con `--no-browser`):
+Ejecución del `.exe` generado (al primer arranque sin `--roots` abre el selector gráfico de carpeta raíz, recuerda la última carpeta elegida y abre automáticamente el navegador en `127.0.0.1`):
 
 ```bash
+# Doble clic o arranque interactivo (recuerda la última carpeta raíz; usa --pick para elegir otra)
+dist\lindecode-md-reader.exe
+dist\lindecode-md-reader.exe --pick
+
+# O pasando carpetas explícitas por CLI (desactiva navegador con --no-browser)
 dist\lindecode-md-reader.exe --roots C:\ruta\a\proyectos --port 8766
 ```
 
-> Si no se indica `--port`, el servidor intenta iniciar en `8765` y, si está ocupado, selecciona automáticamente el siguiente puerto libre en `127.0.0.1`.
+> También puedes cambiar o sumar carpetas raíz en cualquier momento desde el botón **Carpeta…** en la barra superior o el bloque **Carpeta raíz** de la barra lateral. Si no se indica `--port`, el servidor intenta iniciar en `8765` y, si está ocupado, selecciona automáticamente el siguiente puerto libre en `127.0.0.1`.
 
 ## Estructura del repositorio
 

@@ -124,6 +124,10 @@ def build_executable(
         str(spec_dir),
         "--add-data",
         add_data_arg,
+        "--hidden-import",
+        "tkinter",
+        "--hidden-import",
+        "tkinter.filedialog",
     ]
 
     if LOGO_PNG.is_file():

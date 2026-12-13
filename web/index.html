@@ -24,6 +24,9 @@
         </a>
       </div>
       <div class="lc-header-right">
+        <button id="header-pick-root" class="lc-search-trigger lc-folder-trigger" type="button" title="Seleccionar carpeta raíz de proyectos" aria-label="Seleccionar carpeta raíz">
+          <span>Carpeta…</span>
+        </button>
         <button id="search-open" class="lc-search-trigger" type="button" aria-label="Buscar documentos (Ctrl+K)">
           <span>Buscar…</span><kbd>Ctrl K</kbd>
         </button>
@@ -37,6 +40,16 @@
 
   <div id="lc-shell" class="lc-shell">
     <aside class="lc-sidebar" aria-label="Proyectos y documentos">
+      <div class="lc-root-picker">
+        <div class="lc-root-head">
+          <span class="lc-root-label">Carpeta raíz</span>
+          <div class="lc-root-actions">
+            <button id="pick-root-btn" class="lc-root-btn" type="button" title="Cambiar carpeta raíz">Cambiar</button>
+            <button id="add-root-btn" class="lc-root-btn lc-root-btn-icon" type="button" title="Agregar otra carpeta raíz" aria-label="Agregar otra carpeta raíz">+</button>
+          </div>
+        </div>
+        <div id="active-roots-list" class="lc-root-list" aria-live="polite"></div>
+      </div>
       <div class="lc-project-picker">
         <label for="project-select">Proyecto</label>
         <select id="project-select"></select>

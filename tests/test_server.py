@@ -1,13 +1,26 @@
 # Copyright (c) 2026 LindeCode S.A.S. y sus autores. SPDX-License-Identifier: MIT
+import json
 import struct
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from build_exe import png_to_ico
-from server import MarkdownCatalog, resolve_web_dir
+from server import (
+    CSRF_HEADER_NAME,
+    CSRF_HEADER_VALUE,
+    MarkdownCatalog,
+    create_handler,
+    load_saved_roots,
+    resolve_web_dir,
+    save_roots,
+)
 
 
 class MarkdownCatalogTest(unittest.TestCase):
@@ -130,6 +143,90 @@ class MarkdownCatalogTest(unittest.TestCase):
             bad_png.write_bytes(b"not-a-png")
             with self.assertRaises(ValueError):
                 png_to_ico(bad_png, tmp_path / "bad.ico")
+
+    def test_persists_roots_and_enforces_csrf_on_roots_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root_a = base / "workspace-a"
+            root_b = base / "workspace-b"
+            (root_a / "proj-a").mkdir(parents=True)
+            (root_b / "proj-b").mkdir(parents=True)
+            (root_a / "proj-a" / "README.md").write_text("# Proyecto A", encoding="utf-8")
+            (root_b / "proj-b" / "README.md").write_text("# Proyecto B", encoding="utf-8")
+            cfg_file = base / "config.json"
+
+            catalog = MarkdownCatalog([root_a])
+            web_dir = resolve_web_dir()
+            handler = create_handler(catalog, web_dir, persist_roots=True, config_path=cfg_file)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                # Sin cabecera anti-CSRF debe rechazar con 403
+                req_no_csrf = Request(
+                    f"{base_url}/api/roots",
+                    data=json.dumps({"roots": [str(root_b)]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(req_no_csrf)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # Con Origin externo debe rechazar con 403 incluso si intenta enviar la cabecera
+                req_bad_origin = Request(
+                    f"{base_url}/api/roots",
+                    data=json.dumps({"roots": [str(root_b)]}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://evil.example",
+                        CSRF_HEADER_NAME: CSRF_HEADER_VALUE,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx_origin:
+                    urlopen(req_bad_origin)
+                self.assertEqual(ctx_origin.exception.code, 403)
+
+                # Petición local válida cambia la raíz, regenera el índice y persiste config
+                req_ok = Request(
+                    f"{base_url}/api/roots",
+                    data=json.dumps({"roots": [str(root_b)]}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": base_url,
+                        CSRF_HEADER_NAME: CSRF_HEADER_VALUE,
+                    },
+                    method="POST",
+                )
+                with urlopen(req_ok) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(payload["roots"], [str(root_b.resolve())])
+                self.assertEqual([p["name"] for p in payload["index"]["projects"]], ["proj-b"])
+                self.assertEqual(load_saved_roots(cfg_file), [root_b.resolve()])
+
+                # Carpeta inexistente debe devolver 400
+                req_missing = Request(
+                    f"{base_url}/api/roots",
+                    data=json.dumps({"roots": [str(base / "no-existe")]}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": base_url,
+                        CSRF_HEADER_NAME: CSRF_HEADER_VALUE,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx_missing:
+                    urlopen(req_missing)
+                self.assertEqual(ctx_missing.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            save_roots([root_a, root_b], cfg_file)
+            self.assertEqual(load_saved_roots(cfg_file), [root_a.resolve(), root_b.resolve()])
 
 
 if __name__ == "__main__":

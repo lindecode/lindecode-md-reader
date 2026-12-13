@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import mimetypes
 import os
@@ -71,22 +72,123 @@ CSP_HEADER = (
     "base-uri 'self'; "
     "frame-ancestors 'none'"
 )
+CSRF_HEADER_NAME = "X-Requested-With"
+CSRF_HEADER_VALUE = "LindeCode-MD-Reader"
+MAX_JSON_BODY_BYTES = 16 * 1024
+_PICKER_LOCK = threading.Lock()
+
+
+def default_config_path() -> Path:
+    """Devuelve la ruta local del archivo de configuración de usuario (raíces recientes)."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "LindeCode" / "md-reader" / "config.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "lindecode-md-reader" / "config.json"
+
+
+def load_saved_roots(config_path: Path | None = None) -> list[Path]:
+    """Carga las carpetas raíz guardadas previamente si siguen existiendo."""
+    target = config_path or default_config_path()
+    if not target.is_file():
+        return []
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_roots = payload.get("roots") if isinstance(payload, dict) else None
+    if not isinstance(raw_roots, list):
+        return []
+    valid: list[Path] = []
+    for entry in raw_roots:
+        if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+            continue
+        resolved = Path(entry).expanduser().resolve()
+        if resolved.is_dir() and resolved not in valid:
+            valid.append(resolved)
+    return valid
+
+
+def save_roots(roots: list[Path], config_path: Path | None = None) -> None:
+    """Persiste las carpetas raíz seleccionadas en la configuración local del usuario."""
+    target = config_path or default_config_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"roots": [str(r.resolve()) for r in roots]}
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def can_pick_directory_native() -> bool:
+    """Indica si el entorno cuenta con tkinter para abrir el selector nativo de carpetas."""
+    return importlib.util.find_spec("tkinter") is not None
+
+
+def pick_directory_native(initial_dir: Path | None = None) -> Path | None:
+    """Abre el diálogo nativo del sistema operativo para elegir una carpeta raíz."""
+    if not can_pick_directory_native():
+        return None
+    with _PICKER_LOCK:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            root.update()
+            selected = filedialog.askdirectory(
+                parent=root,
+                title="Selecciona la carpeta de proyectos — LindeCode MD Reader",
+                initialdir=str(initial_dir) if initial_dir and initial_dir.is_dir() else str(Path.home()),
+                mustexist=True,
+            )
+            root.destroy()
+        except Exception:
+            return None
+    if not selected:
+        return None
+    resolved = Path(selected).expanduser().resolve()
+    return resolved if resolved.is_dir() else None
 
 
 class MarkdownCatalog:
     """Escanea raíces autorizadas y entrega índice/contenido .md con defensa anti-traversal."""
 
     def __init__(self, roots: list[Path], max_file_bytes: int = MAX_FILE_BYTES) -> None:
+        self._lock = threading.RLock()
         self.roots: list[Path] = []
         self.max_file_bytes = max_file_bytes
+        self.set_roots(roots)
+
+    def get_roots(self) -> list[Path]:
+        with self._lock:
+            return list(self.roots)
+
+    def set_roots(self, roots: list[Path]) -> list[Path]:
+        cleaned: list[Path] = []
         for root in roots:
             resolved = root.expanduser().resolve()
-            if resolved.is_dir() and resolved not in self.roots:
+            if resolved.is_dir() and resolved not in cleaned:
+                cleaned.append(resolved)
+        with self._lock:
+            self.roots = cleaned
+            return list(self.roots)
+
+    def add_root(self, root: Path) -> list[Path]:
+        resolved = root.expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError("La carpeta seleccionada no existe.")
+        with self._lock:
+            if resolved not in self.roots:
                 self.roots.append(resolved)
+            return list(self.roots)
 
     def discover_projects(self) -> dict[str, Path]:
         projects: dict[str, Path] = {}
-        for root in self.roots:
+        for root in self.get_roots():
             child_projects: list[Path] = []
             if not (root / ".git").exists():
                 for child in sorted(self._safe_iterdir(root), key=lambda p: p.name.lower()):
@@ -345,7 +447,12 @@ class MarkdownCatalog:
         return key
 
 
-def create_handler(catalog: MarkdownCatalog, web_dir: Path) -> type[BaseHTTPRequestHandler]:
+def create_handler(
+    catalog: MarkdownCatalog,
+    web_dir: Path,
+    persist_roots: bool = True,
+    config_path: Path | None = None,
+) -> type[BaseHTTPRequestHandler]:
     resolved_web = web_dir.resolve()
 
     class ReaderHandler(BaseHTTPRequestHandler):
@@ -353,6 +460,15 @@ def create_handler(catalog: MarkdownCatalog, web_dir: Path) -> type[BaseHTTPRequ
             parsed = urlparse(self.path)
             if parsed.path == "/api/index":
                 self._send_json(HTTPStatus.OK, catalog.build_index())
+                return
+            if parsed.path == "/api/roots":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "roots": [str(r) for r in catalog.get_roots()],
+                        "canPickNative": can_pick_directory_native(),
+                    },
+                )
                 return
             if parsed.path == "/api/doc":
                 params = parse_qs(parsed.query)
@@ -384,6 +500,96 @@ def create_handler(catalog: MarkdownCatalog, web_dir: Path) -> type[BaseHTTPRequ
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
                 return
             self._serve_static(parsed.path)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path not in {"/api/roots", "/api/roots/pick"}:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND"})
+                return
+            if not self._is_same_origin_local_request():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "FORBIDDEN_ORIGIN"})
+                return
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_JSON"})
+                return
+
+            if parsed.path == "/api/roots/pick":
+                mode = str(body.get("mode", "replace")).strip().lower()
+                if mode not in {"replace", "add"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_MODE"})
+                    return
+                current = catalog.get_roots()
+                initial = current[0] if current else Path.cwd()
+                chosen = pick_directory_native(initial)
+                if chosen is None:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"cancelled": True, "roots": [str(r) for r in current]},
+                    )
+                    return
+                updated = catalog.add_root(chosen) if mode == "add" else catalog.set_roots([chosen])
+                if persist_roots:
+                    save_roots(updated, config_path=config_path)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "cancelled": False,
+                        "roots": [str(r) for r in updated],
+                        "index": catalog.build_index(),
+                    },
+                )
+                return
+
+            raw_roots = body.get("roots")
+            if not isinstance(raw_roots, list) or not raw_roots:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ROOTS_REQUIRED"})
+                return
+            validated: list[Path] = []
+            for entry in raw_roots:
+                if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_ROOT"})
+                    return
+                candidate = Path(entry.strip()).expanduser().resolve()
+                if not candidate.is_dir():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ROOT_NOT_FOUND"})
+                    return
+                if candidate not in validated:
+                    validated.append(candidate)
+            updated = catalog.set_roots(validated)
+            if persist_roots:
+                save_roots(updated, config_path=config_path)
+            self._send_json(
+                HTTPStatus.OK,
+                {"roots": [str(r) for r in updated], "index": catalog.build_index()},
+            )
+
+        def _is_same_origin_local_request(self) -> bool:
+            if self.headers.get(CSRF_HEADER_NAME) != CSRF_HEADER_VALUE:
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.scheme != "http" or parsed_origin.hostname not in {"127.0.0.1", "localhost"}:
+                    return False
+            return True
+
+        def _read_json_body(self) -> dict[str, Any] | None:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None
+            if length < 0 or length > MAX_JSON_BODY_BYTES:
+                return None
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            return data if isinstance(data, dict) else None
 
         def _serve_static(self, raw_path: str) -> None:
             rel = "index.html" if raw_path in {"", "/"} else raw_path.lstrip("/")
@@ -455,8 +661,13 @@ def bind_http_server(
 def main() -> None:
     is_frozen = bool(getattr(sys, "frozen", False))
     parser = argparse.ArgumentParser(description="LindeCode MD Reader (local, 127.0.0.1)")
-    parser.add_argument("--roots", nargs="+", default=[str(Path.cwd())], help="Carpetas raíz permitidas")
+    parser.add_argument("--roots", nargs="+", default=None, help="Carpetas raíz permitidas")
     parser.add_argument("--port", type=int, default=None, help="Puerto local (default: 8765 o siguiente libre)")
+    parser.add_argument(
+        "--pick",
+        action="store_true",
+        help="Abrir selector gráfico de carpeta raíz antes de iniciar el servidor",
+    )
     parser.add_argument(
         "--open",
         dest="open_browser",
@@ -472,11 +683,31 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    initial_roots: list[Path]
+    if args.roots:
+        initial_roots = [Path(r) for r in args.roots]
+    elif args.pick:
+        chosen = pick_directory_native(Path.cwd())
+        initial_roots = [chosen] if chosen else (load_saved_roots() or [Path.cwd()])
+        if chosen:
+            save_roots(initial_roots)
+    else:
+        saved = load_saved_roots()
+        if saved:
+            initial_roots = saved
+        elif is_frozen and can_pick_directory_native():
+            chosen = pick_directory_native(Path.cwd())
+            initial_roots = [chosen] if chosen else [Path.cwd()]
+            if chosen:
+                save_roots(initial_roots)
+        else:
+            initial_roots = [Path.cwd()]
+
     requested_port = 8765 if args.port is None else args.port
     allow_fallback = args.port is None
 
     web_dir = resolve_web_dir()
-    catalog = MarkdownCatalog([Path(r) for r in args.roots])
+    catalog = MarkdownCatalog(initial_roots)
     server, actual_port = bind_http_server(create_handler(catalog, web_dir), requested_port, allow_fallback=allow_fallback)
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"LindeCode MD Reader activo en {url} (Ctrl+C para detener)")

@@ -1,0 +1,3 @@
+# Dependencias opcionales únicamente para empaquetar el ejecutable (.exe)
+# Copyright (c) 2026 LindeCode S.A.S. y sus autores. SPDX-License-Identifier: MIT
+pyinstaller>=6.10.0

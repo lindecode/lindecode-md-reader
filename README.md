@@ -35,11 +35,35 @@ python server.py --roots /ruta/proyecto-a /ruta/proyecto-b --port 8766
 
 Abre en tu navegador: `http://127.0.0.1:8766/`
 
+## Generar ejecutable standalone (`.exe`)
+
+El proyecto incluye el empaquetador [build_exe.py](build_exe.py), que crea un entorno virtual aislado (`.venv-build`), instala PyInstaller (`requirements-build.txt`), convierte el logotipo a `.ico` sin dependencias externas y genera el ejecutable `dist/lindecode-md-reader.exe` con toda la interfaz web embebida:
+
+```bash
+# Generar ejecutable único (.exe en Windows)
+python build_exe.py
+
+# Opcional: indicar un intérprete Python específico (ej. Python 3.13)
+python build_exe.py --python C:\ruta\a\python.exe
+
+# Opcional: generar carpeta distribuible en lugar de un único binario
+python build_exe.py --onedir
+```
+
+Ejecución del `.exe` generado (abre automáticamente el navegador en `127.0.0.1`, desactivable con `--no-browser`):
+
+```bash
+dist\lindecode-md-reader.exe --roots C:\ruta\a\proyectos --port 8766
+```
+
+> Si no se indica `--port`, el servidor intenta iniciar en `8765` y, si está ocupado, selecciona automáticamente el siguiente puerto libre en `127.0.0.1`.
+
 ## Estructura del repositorio
 
 | Ruta | Descripción |
 | --- | --- |
-| `server.py` | Servidor HTTP local (`127.0.0.1`) en Python 3 estándar con índice al vuelo, validación anti-*path traversal* y cabeceras de seguridad. |
+| `server.py` | Servidor HTTP local (`127.0.0.1`) en Python 3 estándar con índice al vuelo, soporte para ejecución empaquetada (`_MEIPASS`), validación anti-*path traversal* y cabeceras de seguridad. |
+| `build_exe.py` · `requirements-build.txt` | Empaquetador en Python (PyInstaller) para construir `dist/lindecode-md-reader.exe` en un entorno aislado. |
 | `web/` | Interfaz web nativa (HTML, CSS, ES Modules, fuentes locales `Manrope` y `DM Mono` y renderizador Markdown 100 % DOM puro). |
 | `tests/test_server.py` | Pruebas automatizadas positivas y negativas (`unittest`). |
 | `LICENSE` · `THIRD_PARTY_NOTICES.md` | Licencia MIT y avisos de tipografías SIL OFL 1.1. |

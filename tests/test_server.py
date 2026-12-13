@@ -1,9 +1,13 @@
 # Copyright (c) 2026 LindeCode S.A.S. y sus autores. SPDX-License-Identifier: MIT
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from server import MarkdownCatalog
+from build_exe import png_to_ico
+from server import MarkdownCatalog, resolve_web_dir
 
 
 class MarkdownCatalogTest(unittest.TestCase):
@@ -101,6 +105,31 @@ class MarkdownCatalogTest(unittest.TestCase):
             self.assertEqual(summary["categories"]["finding"], 1)
             self.assertEqual(summary["categories"]["decision"], 1)
             self.assertEqual(summary["pendingFiles"][0]["path"], "docs/working-in-progress/plan.md")
+
+    def test_resolve_web_dir_supports_pyinstaller_bundle(self) -> None:
+        self.assertEqual(resolve_web_dir().name, "web")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_meipass = Path(tmp)
+            with mock.patch.object(sys, "_MEIPASS", str(fake_meipass), create=True):
+                self.assertEqual(resolve_web_dir(), fake_meipass / "web")
+
+    def test_png_to_ico_wraps_valid_png_and_rejects_invalid_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            valid_png = tmp_path / "icon.png"
+            ihdr = b"\x00\x00\x00\x0dIHDR" + struct.pack(">II", 128, 128) + b"\x08\x06\x00\x00\x00"
+            valid_png.write_bytes(b"\x89PNG\r\n\x1a\n" + ihdr)
+            ico_out = png_to_ico(valid_png, tmp_path / "icon.ico")
+            raw = ico_out.read_bytes()
+            self.assertEqual(raw[:6], struct.pack("<HHH", 0, 1, 1))
+            self.assertEqual(raw[6], 128)
+            self.assertEqual(raw[7], 128)
+            self.assertTrue(raw[22:].startswith(b"\x89PNG\r\n\x1a\n"))
+
+            bad_png = tmp_path / "bad.png"
+            bad_png.write_bytes(b"not-a-png")
+            with self.assertRaises(ValueError):
+                png_to_ico(bad_png, tmp_path / "bad.ico")
 
 
 if __name__ == "__main__":

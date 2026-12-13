@@ -1,5 +1,11 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-build/
+build/
+dist/
+*.spec
+*.exe
+*.ico
 .env
 *.log

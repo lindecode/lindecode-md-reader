@@ -9,6 +9,9 @@ import json
 import mimetypes
 import os
 import re
+import sys
+import threading
+import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -419,16 +422,66 @@ def create_handler(catalog: MarkdownCatalog, web_dir: Path) -> type[BaseHTTPRequ
     return ReaderHandler
 
 
+def resolve_web_dir() -> Path:
+    """Resuelve la carpeta de activos web tanto en ejecución normal como empaquetada (PyInstaller)."""
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    base_dir = Path(bundle_root) if bundle_root else Path(__file__).resolve().parent
+    return base_dir / "web"
+
+
+def bind_http_server(
+    handler_cls: type[BaseHTTPRequestHandler],
+    requested_port: int,
+    allow_fallback: bool = True,
+) -> tuple[ThreadingHTTPServer, int]:
+    """Enlaza el servidor exclusivamente en 127.0.0.1; si el puerto por defecto está ocupado, busca uno libre."""
+    ports_to_try = [requested_port]
+    if allow_fallback and requested_port > 0:
+        ports_to_try.extend(range(requested_port + 1, min(requested_port + 35, 65535)))
+
+    last_error: OSError | None = None
+    for candidate_port in ports_to_try:
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", candidate_port), handler_cls)
+            return server, int(server.server_address[1])
+        except OSError as exc:
+            last_error = exc
+            if not allow_fallback:
+                raise
+    assert last_error is not None
+    raise last_error
+
+
 def main() -> None:
+    is_frozen = bool(getattr(sys, "frozen", False))
     parser = argparse.ArgumentParser(description="LindeCode MD Reader (local, 127.0.0.1)")
     parser.add_argument("--roots", nargs="+", default=[str(Path.cwd())], help="Carpetas raíz permitidas")
-    parser.add_argument("--port", type=int, default=8765, help="Puerto local (default: 8765)")
+    parser.add_argument("--port", type=int, default=None, help="Puerto local (default: 8765 o siguiente libre)")
+    parser.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        default=is_frozen,
+        help="Abrir el navegador automáticamente al iniciar (activo por defecto en el ejecutable .exe)",
+    )
+    parser.add_argument(
+        "--no-browser",
+        dest="open_browser",
+        action="store_false",
+        help="No abrir el navegador automáticamente",
+    )
     args = parser.parse_args()
 
-    web_dir = Path(__file__).resolve().parent / "web"
+    requested_port = 8765 if args.port is None else args.port
+    allow_fallback = args.port is None
+
+    web_dir = resolve_web_dir()
     catalog = MarkdownCatalog([Path(r) for r in args.roots])
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(catalog, web_dir))
-    print(f"LindeCode MD Reader activo en http://127.0.0.1:{args.port}/ (Ctrl+C para detener)")
+    server, actual_port = bind_http_server(create_handler(catalog, web_dir), requested_port, allow_fallback=allow_fallback)
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"LindeCode MD Reader activo en {url} (Ctrl+C para detener)")
+    if args.open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

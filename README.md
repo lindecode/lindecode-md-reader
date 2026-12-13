@@ -1,5 +1,7 @@
 # LindeCode MD Reader
 
+![LindeCode MD Reader](web/assets/md-reader.png)
+
 Lector local y de código abierto (licencia **MIT**) para explorar la documentación Markdown (`.md`) de uno o múltiples proyectos, generando el índice, la clasificación de documentos y el seguimiento de avance **al vuelo**.
 
 ## Características principales
